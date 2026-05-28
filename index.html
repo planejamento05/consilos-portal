@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Consilos - Portal de Projetos</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.5.0/Recharts.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', sans-serif; background: #f2f2f2; }
+  @keyframes fadeIn { from { opacity:0; transform:translateX(-50%) translateY(10px); } to { opacity:1; transform:translateX(-50%) translateY(0); } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useEffect } = React;
+const { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } = Recharts;
+
+const RED = "#C8102E", DARK = "#1a1a1a", GRAY = "#4a4a4a", LIGHTGRAY = "#f2f2f2";
+
+const STORAGE_KEY_PROJETOS = "consilos_projetos";
+const STORAGE_KEY_LOGOS    = "consilos_logos";
+const STORAGE_KEY_LOG      = "consilos_log";
+const STORAGE_KEY_VISTO    = "consilos_log_visto";
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+const parseVal   = v => { if (v==null||v==="") return 0; if (typeof v==="number") return v; return parseFloat(String(v).replace(",","."))||0; };
+const clientKey  = d => d.trim().split(/\s+/)[0].toLowerCase();
+const clientLabel= d => d.trim().split(/\s+/)[0];
+const normalizar = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().trim();
+const initialsOf = n => n.split(" ").filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("");
+
+const parsePeso = v => {
+  if (v==null||v==="") return 0;
+  if (typeof v==="number") return v;
+  const s=String(v).trim();
+  if (s.includes(",")) return parseFloat(s.replace(/\./g,"").replace(",","."))||0;
+  return parseFloat(s)||0;
+};
+const formatPeso = v => { if (v==null||v==="") return "0 Kg"; return parsePeso(v).toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2})+" Kg"; };
+
+const formatarData = v => {
+  if (!v) return "";
+  const s=String(v).trim();
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(s)) return s;
+  const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (m) { const [,mo,d,y]=m; const ano=y.length===2?"20"+y:y; return `${d.padStart(2,"0")}/${mo.padStart(2,"0")}/${ano}`; }
+  const n=parseInt(s);
+  if (!isNaN(n)&&n>40000) { const dt=new Date(Math.round((n-25569)*86400*1000)); return `${String(dt.getUTCDate()).padStart(2,"0")}/${String(dt.getUTCMonth()+1).padStart(2,"0")}/${dt.getUTCFullYear()}`; }
+  return s;
+};
+
+const parseDataOrdem = d => { if (!d) return 0; const p=d.split("/"); return p.length===3?new Date(`${p[2]}-${p[1]}-${p[0]}`).getTime():0; };
+
+// ── localStorage wrapper ──────────────────────────────────────────────────────
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k,v) => { try { localStorage.setItem(k,v); } catch {} },
+};
+
+// ── Excel parser ──────────────────────────────────────────────────────────────
+function parseExcel(data) {
+  const wb = XLSX.read(data,{type:"array"});
+  const relacaoName = wb.SheetNames.find(n=>normalizar(n).includes("relacao")||normalizar(n).includes("relação"));
+  const datas={};
+  if (relacaoName) {
+    const rr=XLSX.utils.sheet_to_json(wb.Sheets[relacaoName],{header:1,raw:true});
+    for (let i=1;i<rr.length;i++) {
+      const row=rr[i]; if (!row||!row[1]) continue;
+      const num=String(row[1]||"").trim();
+      if (num) datas[num]={ analista:String(row[3]||"").trim(), pesoTotal:row[5]!=null?row[5]:"", pesoF1:row[6]!=null?row[6]:"", pesoF2:row[7]!=null?row[7]:"", dataFap:formatarData(row[14]), dataContrato:formatarData(row[15]) };
+    }
+  }
+  const ws=wb.Sheets[wb.SheetNames[0]];
+  const rows=XLSX.utils.sheet_to_json(ws,{header:1,raw:true});
+  const colA=String(rows[1]?.[0]||"").trim().toUpperCase();
+  const isNovo=colA==="EMBARQUE"||colA==="FABRICACAO";
+  if (isNovo) {
+    const pm={};
+    for (let i=1;i<rows.length;i++) {
+      const row=rows[i]; if (!row||row.length<9) continue;
+      const tarefa=String(row[0]||"").trim().toUpperCase(), np=String(row[2]||"").trim(), dp=String(row[3]||"").trim();
+      const fase=String(row[4]||"").trim(), edt=String(row[5]||"").trim(), tag=String(row[6]||"").trim(), nome=String(row[7]||"").trim(), pct=parseVal(row[8]);
+      if (!np||!tag) continue;
+      if (!pm[np]) pm[np]={num:np,desc:dp,...(datas[np]||{}),equipamentos:{}};
+      if (!pm[np].equipamentos[tag]) pm[np].equipamentos[tag]={tag,nome,fase,edt,produzida:0,embarcada:0};
+      if (tarefa.includes("FABRICAC")) pm[np].equipamentos[tag].produzida=pct;
+      if (tarefa.includes("EMBARQUE")) pm[np].equipamentos[tag].embarcada=pct;
+    }
+    return Object.values(pm).map(p=>({...p,equipamentos:Object.values(p.equipamentos)}));
+  } else {
+    const pm={};
+    for (let i=1;i<rows.length;i++) {
+      const row=rows[i]; if (!row||row.length<2) continue;
+      const num=String(row[0]||"").trim(), desc=String(row[1]||"").trim(), fase=String(row[2]||"").trim();
+      const tag=String(row[3]||"").trim(), edt=String(row[4]||"").trim();
+      const nome=[String(row[5]||"").trim(),String(row[6]||"").trim()].filter(Boolean).join(" - ");
+      const produzida=parseVal(row[12]), embarcada=parseVal(row[13]);
+      if (!num) continue;
+      if (!pm[num]) pm[num]={num,desc,...(datas[num]||{}),equipamentos:[]};
+      if (tag) pm[num].equipamentos.push({tag,edt,nome,fase,produzida,embarcada});
+    }
+    return Object.values(pm);
+  }
+}
+
+// ── HTML export ───────────────────────────────────────────────────────────────
+function buildHTML(title,logo,content) {
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"/><title>${title}</title>
+<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',sans-serif;background:#f2f2f2;color:#1a1a1a;padding:32px}.header{background:#1a1a1a;border-radius:10px;padding:20px 24px;display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.logo-wrap{display:flex;align-items:center;gap:10px}.logo-c{background:#C8102E;width:36px;height:36px;border-radius:7px;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:900;color:#fff}.brand{color:#fff;font-size:18px;font-weight:800}.brand span{color:#555;font-size:11px;margin-left:6px}.client-logo img{height:44px;max-width:120px;object-fit:contain;background:#fff;border-radius:6px;padding:4px 8px}.proj-box{background:#1a1a1a;border-radius:10px;padding:14px 18px;margin-bottom:14px}.proj-num{color:#C8102E;font-size:11px;font-weight:700;letter-spacing:1px}.proj-desc{color:#fff;font-size:15px;font-weight:700}.cards{display:flex;gap:12px;margin-bottom:16px}.card{flex:1;background:#fff;border-radius:10px;padding:12px 14px;box-shadow:0 2px 8px rgba(0,0,0,.08)}.card.red{border-top:4px solid #C8102E}.card.gray{border-top:4px solid #4a4a4a}.card-label{font-size:11px;color:#4a4a4a;font-weight:600}.card-val{font-size:24px;font-weight:800}.card.red .card-val{color:#C8102E}.card.gray .card-val{color:#4a4a4a}table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.07);margin-bottom:8px}th{background:#1a1a1a;color:#fff;padding:9px 14px;font-size:12px;text-align:left}td{padding:9px 14px;font-size:12px;border-bottom:1px solid #f0f0f0;vertical-align:middle}tr:last-child td{border-bottom:none}.fase-header{background:#2a2a2a;color:#fff;font-size:11px;font-weight:800;letter-spacing:1px;padding:7px 14px}.tag{background:#C8102E;color:#fff;border-radius:4px;padding:2px 7px;font-size:10px;font-weight:800}.bar-wrap{background:#e0e0e0;border-radius:4px;height:7px;width:100px;display:inline-block;vertical-align:middle;margin-right:6px}.bar{height:100%;border-radius:4px}.bar.red{background:#C8102E}.bar.gray{background:#4a4a4a}.pct{font-weight:700;font-size:11px}.pct.red{color:#C8102E}.pct.gray{color:#4a4a4a}.footer{margin-top:16px;text-align:center;font-size:11px;color:#aaa}</style>
+</head><body>
+<div class="header"><div class="logo-wrap"><div class="logo-c">C</div><div class="brand">CONSILOS <span>PORTAL DE PROJETOS</span></div></div>${logo?`<div class="client-logo"><img src="${logo}"/></div>`:""}</div>
+${content}
+<div class="footer">Gerado por Consilos – ${new Date().toLocaleDateString("pt-BR")}</div>
+</body></html>`;
+}
+
+function renderEqsHTML(eqs) {
+  return eqs.map(eq=>`<tr><td><span class="tag">${eq.tag||"—"}</span></td><td>${eq.edt||""} ${eq.nome||"—"}</td><td><div class="bar-wrap"><div class="bar red" style="width:${Math.min(eq.produzida,100)}%"></div></div><span class="pct red">${eq.produzida}%</span></td><td><div class="bar-wrap"><div class="bar gray" style="width:${Math.min(eq.embarcada,100)}%"></div></div><span class="pct gray">${eq.embarcada}%</span></td></tr>`).join("");
+}
+
+function buildReportHTML(proj,filtered,avgProd,avgEmb,logo,faseAtiva) {
+  const fases=[...new Set(filtered.map(e=>e.fase).filter(Boolean))].sort();
+  const tbl=fases.length>0&&!faseAtiva?fases.map(f=>`<tr><td colspan="4" class="fase-header">FASE ${f}</td></tr>${renderEqsHTML(filtered.filter(e=>e.fase===f))}`).join("")
+    :faseAtiva?`<tr><td colspan="4" class="fase-header">FASE ${faseAtiva}</td></tr>${renderEqsHTML(filtered)}`:renderEqsHTML(filtered);
+  return buildHTML(`Consilos – ${proj.num}`,logo,`<div class="proj-box"><div class="proj-num">${proj.num}</div><div class="proj-desc">${proj.desc}</div></div><div class="cards"><div class="card red"><div class="card-label">Média Produzida</div><div class="card-val">${avgProd}%</div></div><div class="card gray"><div class="card-label">Média Embarcada</div><div class="card-val">${avgEmb}%</div></div></div><table><thead><tr><th>TAG</th><th>Descrição</th><th>% Produzida</th><th>% Embarcada</th></tr></thead><tbody>${tbl}</tbody></table>`);
+}
+
+function buildClientHTML(cliente,projetos,logo) {
+  const projs=projetos.filter(p=>clientKey(p.desc)===cliente.key);
+  const body=projs.map(p=>{
+    const avgP=p.equipamentos.length?Math.round(p.equipamentos.reduce((s,e)=>s+e.produzida,0)/p.equipamentos.length):0;
+    const avgE=p.equipamentos.length?Math.round(p.equipamentos.reduce((s,e)=>s+e.embarcada,0)/p.equipamentos.length):0;
+    const fases=[...new Set(p.equipamentos.map(e=>e.fase).filter(Boolean))].sort();
+    const tbl=fases.length>0?fases.map(f=>`<tr><td colspan="4" class="fase-header">FASE ${f}</td></tr>${renderEqsHTML(p.equipamentos.filter(e=>e.fase===f))}`).join(""):renderEqsHTML(p.equipamentos);
+    return `<div class="proj-box"><div class="proj-num">${p.num}</div><div class="proj-desc">${p.desc}</div></div><div class="cards"><div class="card red"><div class="card-label">Média Produzida</div><div class="card-val">${avgP}%</div></div><div class="card gray"><div class="card-label">Média Embarcada</div><div class="card-val">${avgE}%</div></div></div><table><thead><tr><th>TAG</th><th>Descrição</th><th>% Produzida</th><th>% Embarcada</th></tr></thead><tbody>${tbl}</tbody></table><div style="margin-bottom:32px"></div>`;
+  }).join("");
+  return buildHTML(`Consilos – ${cliente.label}`,logo,`<div style="background:#1a1a1a;border-radius:10px;padding:14px 18px;margin-bottom:24px;display:flex;align-items:center;gap:14px">${logo?`<img src="${logo}" style="height:40px;max-width:100px;object-fit:contain;background:#fff;border-radius:6px;padding:3px 7px"/>`:`<div style="background:#C8102E;border-radius:8px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:900;color:#fff">${cliente.label[0].toUpperCase()}</div>`}<div><div style="color:#aaa;font-size:11px;font-weight:600">CLIENTE</div><div style="color:#fff;font-size:17px;font-weight:800">${cliente.label}</div><div style="color:#666;font-size:12px">${projs.length} projeto${projs.length!==1?"s":""}</div></div></div>${body}`);
+}
+
+const downloadHTML = (html,filename) => {
+  const b64=btoa(unescape(encodeURIComponent(html)));
+  const a=document.createElement("a");
+  a.href="data:text/html;base64,"+b64;
+  a.download=filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+};
+
+// ── Components ────────────────────────────────────────────────────────────────
+function ProgressBar({value,color}) {
+  return <div style={{background:"#e0e0e0",borderRadius:6,height:8,flex:1}}><div style={{width:`${Math.min(Math.max(value,0),100)}%`,background:color,height:"100%",borderRadius:6,transition:"width 0.5s"}}/></div>;
+}
+
+function Toast({msg,onClose}) {
+  return <div style={{position:"fixed",bottom:24,left:"50%",transform:"translateX(-50%)",background:"#222",color:"#fff",borderRadius:10,padding:"12px 22px",fontSize:13,fontWeight:600,display:"flex",alignItems:"center",gap:10,boxShadow:"0 4px 20px rgba(0,0,0,0.3)",zIndex:999,animation:"fadeIn 0.3s",whiteSpace:"nowrap"}}><span style={{color:"#4caf50",fontSize:17}}>✔</span>{msg}<button onClick={onClose} style={{background:"none",border:"none",color:"#aaa",cursor:"pointer",fontSize:16,marginLeft:6}}>×</button></div>;
+}
+
+function LogoUpload({projDesc,projetos,logos,setLogos,size=32}) {
+  const ref=useRef();
+  const key=clientKey(projDesc);
+  const logo=logos[key];
+  const handle=e=>{
+    const file=e.target.files[0]; if (!file) return;
+    const reader=new FileReader();
+    reader.onload=ev=>{
+      const nl={...logos};
+      projetos.forEach(p=>{if(clientKey(p.desc)===key)nl[key]=ev.target.result;});
+      setLogos(nl);
+      store.set(STORAGE_KEY_LOGOS,JSON.stringify(nl));
+    };
+    reader.readAsDataURL(file);
+    e.target.value="";
+  };
+  return <div onClick={e=>e.stopPropagation()} style={{display:"flex",alignItems:"center"}}>
+    {logo?<img src={logo} alt="logo" style={{height:size,maxWidth:size*3,objectFit:"contain",borderRadius:4,cursor:"pointer"}} onClick={()=>ref.current.click()}/>
+      :<button onClick={()=>ref.current.click()} style={{background:"none",border:"1px dashed #ccc",borderRadius:5,padding:"3px 7px",fontSize:10,color:"#aaa",cursor:"pointer",whiteSpace:"nowrap"}}>+ Logo</button>}
+    <input ref={ref} type="file" accept="image/*" onChange={handle} style={{display:"none"}}/>
+  </div>;
+}
+
+function EqDropdown({equipamentos,eqFilter,setEqFilter}) {
+  const [open,setOpen]=useState(false);
+  const [search,setSearch]=useState("");
+  const ref=useRef();
+  useEffect(()=>{
+    const h=e=>{if(ref.current&&!ref.current.contains(e.target))setOpen(false);};
+    document.addEventListener("mousedown",h);
+    return()=>document.removeEventListener("mousedown",h);
+  },[]);
+  const opts=equipamentos.filter(eq=>!search||eq.tag.toLowerCase().includes(search.toLowerCase())||eq.nome.toLowerCase().includes(search.toLowerCase()));
+  const all=eqFilter.size===0;
+  return <div ref={ref} style={{position:"relative"}}>
+    <button onClick={()=>setOpen(o=>!o)} style={{display:"flex",alignItems:"center",gap:6,padding:"6px 12px",borderRadius:6,border:"1px solid #ccc",background:"#fff",fontSize:12,cursor:"pointer",color:DARK,width:"100%"}}>
+      <span style={{flex:1,textAlign:"left"}}>{all?"Todos os equipamentos":`${eqFilter.size} selecionado${eqFilter.size!==1?"s":""}`}</span>
+      <span style={{color:"#999",fontSize:10}}>{open?"▲":"▼"}</span>
+    </button>
+    {open&&<div style={{position:"absolute",top:"calc(100% + 4px)",left:0,right:0,background:"#fff",border:"1px solid #ddd",borderRadius:6,boxShadow:"0 4px 16px rgba(0,0,0,0.12)",zIndex:200}}>
+      <div style={{padding:"6px 8px",borderBottom:"1px solid #eee",background:"#f9f9f9"}}>
+        <input autoFocus value={search} onChange={e=>setSearch(e.target.value)} placeholder="🔍 Pesquisar..." style={{width:"100%",padding:"4px 6px",borderRadius:5,border:"1px solid #ddd",fontSize:12,boxSizing:"border-box"}}/>
+      </div>
+      <div style={{maxHeight:200,overflowY:"auto"}}>
+        <label style={{display:"flex",alignItems:"center",gap:8,padding:"6px 12px",cursor:"pointer",fontSize:12,fontWeight:700,color:GRAY,borderBottom:"1px solid #f0f0f0",background:"#fafafa"}}>
+          <input type="checkbox" checked={all} onChange={()=>setEqFilter(new Set())} style={{accentColor:RED}}/>(Selecionar tudo)
+        </label>
+        {opts.map((eq,i)=>{
+          const k=eq.tag||eq.nome; const checked=all||eqFilter.has(k);
+          return <label key={i} style={{display:"flex",alignItems:"center",gap:8,padding:"6px 12px",cursor:"pointer",fontSize:12,color:DARK,background:(!all&&checked)?"#fff5f5":"transparent",borderBottom:"1px solid #f9f9f9"}}>
+            <input type="checkbox" checked={checked} onChange={()=>setEqFilter(prev=>{const b=prev.size===0?new Set(equipamentos.map(e=>e.tag||e.nome)):new Set(prev);if(b.has(k))b.delete(k);else b.add(k);return b.size===equipamentos.length?new Set():b;})} style={{accentColor:RED}}/>
+            <span style={{background:RED,color:"#fff",borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:800,flexShrink:0}}>{eq.tag||"—"}</span>
+            <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{eq.nome}</span>
+          </label>;
+        })}
+        {opts.length===0&&<div style={{padding:"10px 12px",fontSize:12,color:"#aaa"}}>Nenhum resultado.</div>}
+      </div>
+    </div>}
+  </div>;
+}
+
+function LogModal({log,onClose}) {
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:500,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
+    <div style={{background:"#fff",borderRadius:12,width:"100%",maxWidth:480,maxHeight:"80vh",display:"flex",flexDirection:"column",boxShadow:"0 8px 32px rgba(0,0,0,0.2)"}}>
+      <div style={{background:DARK,borderRadius:"12px 12px 0 0",padding:"14px 18px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+        <span style={{color:"#fff",fontWeight:700,fontSize:14}}>📋 Log de Projetos Removidos</span>
+        <button onClick={onClose} style={{background:"none",border:"none",color:"#aaa",cursor:"pointer",fontSize:18}}>×</button>
+      </div>
+      <div style={{overflowY:"auto",flex:1,padding:"12px 0"}}>
+        {log.length===0?<div style={{textAlign:"center",color:"#aaa",padding:32,fontSize:13}}>Nenhum projeto removido ainda.</div>
+          :[...log].reverse().map((entry,i)=><div key={i} style={{padding:"10px 18px",borderBottom:"1px solid #f0f0f0"}}>
+            <div style={{fontSize:11,color:"#aaa",marginBottom:4}}>{entry.data}</div>
+            {entry.projetos.map((p,j)=><div key={j} style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
+              <span style={{background:RED,color:"#fff",borderRadius:4,padding:"1px 7px",fontSize:10,fontWeight:800}}>{p.num}</span>
+              <span style={{fontSize:12,color:DARK,fontWeight:600}}>{p.desc}</span>
+            </div>)}
+          </div>)}
+      </div>
+      {log.length>0&&<div style={{padding:"10px 18px",borderTop:"1px solid #eee",display:"flex",justifyContent:"flex-end"}}><button onClick={onClose} style={{background:RED,border:"none",color:"#fff",borderRadius:6,padding:"6px 16px",fontSize:12,fontWeight:700,cursor:"pointer"}}>Fechar</button></div>}
+    </div>
+  </div>;
+}
+
+function ProjectDetail({proj,onBack,logos}) {
+  const [ft,setFt]=useState("todos");
+  const [minP,setMinP]=useState(""); const [minE,setMinE]=useState("");
+  const [eqF,setEqF]=useState(new Set());
+  const [faseA,setFaseA]=useState(""); const [ordemF,setOrdemF]=useState("asc"); const [ordemPct,setOrdemPct]=useState(null);
+  const fases=[...new Set(proj.equipamentos.map(e=>e.fase).filter(Boolean))].sort();
+  const avgP=proj.equipamentos.length?Math.round(proj.equipamentos.reduce((s,e)=>s+e.produzida,0)/proj.equipamentos.length):0;
+  const avgE=proj.equipamentos.length?Math.round(proj.equipamentos.reduce((s,e)=>s+e.embarcada,0)/proj.equipamentos.length):0;
+  const logo=logos[clientKey(proj.desc)];
+  const fb=proj.equipamentos.filter(eq=>{
+    const pf=faseA===""||eq.fase===faseA;
+    const pt=(()=>{
+      if(ft==="produzida") return eq.produzida>=(parseFloat(minP)||0);
+      if(ft==="embarcada") return eq.embarcada>=(parseFloat(minE)||0);
+      if(ft==="equipamento") return eqF.size===0||eqF.has(eq.tag||eq.nome);
+      if(ft==="ocultar100p") return eq.produzida<100;
+      if(ft==="ocultar100e") return eq.embarcada<100;
+      if(ft==="so100p") return eq.produzida===100;
+      if(ft==="so100e") return eq.embarcada===100;
+      return true;
+    })();
+    return pf&&pt;
+  });
+  const filtered=ordemPct?[...fb].sort((a,b)=>ordemPct==="prod_asc"?a.produzida-b.produzida:ordemPct==="prod_desc"?b.produzida-a.produzida:ordemPct==="emb_asc"?a.embarcada-b.embarcada:b.embarcada-a.embarcada):fb;
+  const cd=filtered.map(e=>({name:e.tag||e.nome.slice(0,10),Produzida:e.produzida,Embarcada:e.embarcada}));
+  const bs=a=>({padding:"5px 11px",borderRadius:6,border:`1px solid ${a?RED:"#ccc"}`,background:a?RED:"#fff",color:a?"#fff":GRAY,fontSize:12,fontWeight:600,cursor:"pointer"});
+  const fo=[...fases].sort((a,b)=>ordemF==="asc"?a-b:b-a);
+  return <div style={{paddingBottom:40}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+      <button onClick={onBack} style={{background:"none",border:"none",color:RED,cursor:"pointer",fontSize:13,display:"flex",alignItems:"center",gap:4}}>← Voltar</button>
+      <button onClick={()=>downloadHTML(buildReportHTML(proj,filtered,avgP,avgE,logo,faseA),`Consilos_${proj.num}.html`)} style={{background:RED,border:"none",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:12,fontWeight:700,cursor:"pointer"}}>🌐 Exportar HTML</button>
+    </div>
+    {logo&&<div style={{display:"flex",justifyContent:"center",marginBottom:16}}><img src={logo} alt="logo" style={{height:52,maxWidth:160,objectFit:"contain"}}/></div>}
+    <div style={{background:DARK,borderRadius:10,padding:"16px 20px",marginBottom:20}}>
+      <div style={{color:RED,fontSize:11,fontWeight:700,letterSpacing:1}}>{proj.num}</div>
+      <div style={{color:"#fff",fontSize:17,fontWeight:700}}>{proj.desc}</div>
+    </div>
+    <div style={{display:"flex",gap:12,marginBottom:24}}>
+      {[{label:"Média Produzida",val:avgP,color:RED},{label:"Média Embarcada",val:avgE,color:GRAY}].map(c=><div key={c.label} style={{flex:1,background:"#fff",borderRadius:10,padding:"14px 16px",boxShadow:"0 2px 8px rgba(0,0,0,0.08)",borderTop:`4px solid ${c.color}`}}><div style={{fontSize:11,color:GRAY,fontWeight:600}}>{c.label}</div><div style={{fontSize:30,fontWeight:800,color:c.color}}>{c.val}%</div></div>)}
+    </div>
+    <div style={{background:"#fff",borderRadius:10,padding:"16px",boxShadow:"0 2px 8px rgba(0,0,0,0.08)",marginBottom:24}}>
+      <div style={{fontWeight:700,color:DARK,marginBottom:12,fontSize:13}}>% por Equipamento</div>
+      <ResponsiveContainer width="100%" height={200}>
+        <BarChart data={cd} margin={{top:0,right:10,left:-20,bottom:30}}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#eee"/>
+          <XAxis dataKey="name" tick={{fontSize:10,fill:GRAY}} angle={-30} textAnchor="end" interval={0}/>
+          <YAxis tick={{fontSize:11}} domain={[0,100]}/>
+          <Tooltip formatter={v=>`${v}%`}/>
+          <Legend verticalAlign="top" wrapperStyle={{fontSize:12}}/>
+          <Bar dataKey="Produzida" fill={RED} radius={[4,4,0,0]}/>
+          <Bar dataKey="Embarcada" fill={GRAY} radius={[4,4,0,0]}/>
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+    <div style={{background:"#fff",borderRadius:10,padding:"14px 16px",boxShadow:"0 2px 8px rgba(0,0,0,0.06)",marginBottom:16}}>
+      <div style={{fontSize:12,fontWeight:700,color:GRAY,marginBottom:10}}>FILTRAR EQUIPAMENTOS</div>
+      {fases.length>0&&<div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+        <span style={{fontSize:12,color:GRAY,fontWeight:600}}>Fase:</span>
+        <button onClick={()=>setFaseA("")} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${faseA===""?RED:"#ccc"}`,background:faseA===""?RED:"#fff",color:faseA===""?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>Todas</button>
+        {fases.map(f=><button key={f} onClick={()=>setFaseA(faseA===f?"":f)} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${faseA===f?RED:"#ccc"}`,background:faseA===f?RED:"#fff",color:faseA===f?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>Fase {f}</button>)}
+      </div>}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
+        {[["todos","Todos"],["produzida","% Produzida"],["embarcada","% Embarcada"],["equipamento","Equipamento"],["ocultar100p","Ocultar 100% Prod."],["ocultar100e","Ocultar 100% Emb."],["so100p","Só 100% Prod."],["so100e","Só 100% Emb."]].map(([k,l])=><button key={k} style={bs(ft===k)} onClick={()=>{setFt(k);setMinP("");setMinE("");setEqF(new Set());}}>{l}</button>)}
+      </div>
+      {ft==="produzida"&&<div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:12,color:GRAY}}>Mínimo %:</span><input type="number" value={minP} onChange={e=>setMinP(e.target.value)} placeholder="ex: 50" style={{width:80,padding:"5px 8px",borderRadius:6,border:"1px solid #ddd",fontSize:13}}/></div>}
+      {ft==="embarcada"&&<div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:12,color:GRAY}}>Mínimo %:</span><input type="number" value={minE} onChange={e=>setMinE(e.target.value)} placeholder="ex: 50" style={{width:80,padding:"5px 8px",borderRadius:6,border:"1px solid #ddd",fontSize:13}}/></div>}
+      {ft==="equipamento"&&<EqDropdown equipamentos={proj.equipamentos} eqFilter={eqF} setEqFilter={setEqF}/>}
+    </div>
+    {faseA===""&&fases.length>0&&!ordemPct&&<div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+      <span style={{fontSize:12,color:GRAY,fontWeight:600}}>Ordenar fase:</span>
+      {[["asc","↑"],["desc","↓"]].map(([k,l])=><button key={k} onClick={()=>setOrdemF(k)} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${ordemF===k?RED:"#ccc"}`,background:ordemF===k?RED:"#fff",color:ordemF===k?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>{l}</button>)}
+    </div>}
+    <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+      <span style={{fontSize:12,color:GRAY,fontWeight:600}}>Ordenar:</span>
+      {[["prod_asc","Prod ↑"],["prod_desc","Prod ↓"],["emb_asc","Emb ↑"],["emb_desc","Emb ↓"]].map(([k,l])=><button key={k} onClick={()=>setOrdemPct(ordemPct===k?null:k)} style={{padding:"4px 10px",borderRadius:6,border:`1px solid ${ordemPct===k?RED:"#ccc"}`,background:ordemPct===k?RED:"#fff",color:ordemPct===k?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>{l}</button>)}
+    </div>
+    <div style={{fontSize:12,color:"#999",marginBottom:10}}>{filtered.length} equipamento{filtered.length!==1?"s":""} encontrado{filtered.length!==1?"s":""}</div>
+    <div style={{display:"flex",flexDirection:"column",gap:10}}>
+      {(faseA===""&&fases.length>0?fo:faseA?[faseA]:[null]).map(fase=><div key={fase??"all"}>
+        {fase&&<div style={{fontSize:11,fontWeight:800,color:"#fff",background:DARK,borderRadius:6,padding:"4px 12px",marginBottom:8,display:"inline-block",letterSpacing:1}}>FASE {fase}</div>}
+        {filtered.filter(eq=>fase===null||eq.fase===fase).map((eq,i)=><div key={i} style={{background:"#fff",borderRadius:10,padding:"14px 16px",boxShadow:"0 2px 8px rgba(0,0,0,0.06)",marginBottom:10}}>
+          <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+            <span style={{background:RED,color:"#fff",borderRadius:5,padding:"2px 8px",fontSize:11,fontWeight:800}}>{eq.tag||"—"}</span>
+            {eq.edt&&<span style={{background:GRAY,color:"#fff",borderRadius:5,padding:"2px 8px",fontSize:11,fontWeight:700}}>{eq.edt}</span>}
+            <span style={{fontWeight:600,color:DARK,fontSize:13}}>{eq.nome||"Sem descrição"}</span>
+          </div>
+          <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:6}}>
+            <span style={{fontSize:11,color:RED,fontWeight:700,minWidth:80}}>Produzida</span>
+            <ProgressBar value={eq.produzida} color={RED}/>
+            <span style={{fontSize:12,fontWeight:700,color:RED,minWidth:40,textAlign:"right"}}>{eq.produzida}%</span>
+          </div>
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <span style={{fontSize:11,color:GRAY,fontWeight:700,minWidth:80}}>Embarcada</span>
+            <ProgressBar value={eq.embarcada} color={GRAY}/>
+            <span style={{fontSize:12,fontWeight:700,color:GRAY,minWidth:40,textAlign:"right"}}>{eq.embarcada}%</span>
+          </div>
+        </div>)}
+      </div>)}
+      {filtered.length===0&&<div style={{textAlign:"center",color:"#aaa",padding:30,fontSize:13}}>Nenhum equipamento encontrado.</div>}
+    </div>
+  </div>;
+}
+
+function groupByClient(projs) {
+  const m={};
+  projs.forEach(p=>{const k=clientKey(p.desc);if(!m[k])m[k]={key:k,label:clientLabel(p.desc),projetos:[]};m[k].projetos.push(p);});
+  return Object.values(m);
+}
+function groupByAnalista(projs) {
+  const m={};
+  projs.forEach(p=>{const a=p.analista||"Sem analista";if(!m[a])m[a]={nome:a,projetos:[]};m[a].projetos.push(p);});
+  return Object.values(m).sort((a,b)=>a.nome.localeCompare(b.nome,"pt-BR"));
+}
+
+function ClienteCard({c,logos,onClick}) {
+  const allEqs=c.projetos.flatMap(p=>p.equipamentos);
+  const avgP=allEqs.length?Math.round(allEqs.reduce((s,e)=>s+e.produzida,0)/allEqs.length):0;
+  const avgE=allEqs.length?Math.round(allEqs.reduce((s,e)=>s+e.embarcada,0)/allEqs.length):0;
+  const logo=logos[c.key];
+  return <div onClick={onClick} style={{background:"#fff",borderRadius:12,padding:"24px 20px",boxShadow:"0 2px 8px rgba(0,0,0,0.07)",cursor:"pointer",borderTop:`4px solid ${RED}`,transition:"transform 0.15s,box-shadow 0.15s"}}
+    onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-3px)";e.currentTarget.style.boxShadow="0 8px 20px rgba(0,0,0,0.12)";}}
+    onMouseLeave={e=>{e.currentTarget.style.transform="";e.currentTarget.style.boxShadow="0 2px 8px rgba(0,0,0,0.07)";}}>
+    <div style={{display:"flex",justifyContent:"center",marginBottom:16,height:56}}>
+      {logo?<img src={logo} alt="logo" style={{height:56,maxWidth:150,objectFit:"contain"}}/>
+        :<div style={{background:DARK,borderRadius:8,width:56,height:56,display:"flex",alignItems:"center",justifyContent:"center",fontSize:24,fontWeight:900,color:RED}}>{c.label[0].toUpperCase()}</div>}
+    </div>
+    <div style={{textAlign:"center",fontWeight:800,fontSize:17,color:DARK,marginBottom:4}}>{c.label}</div>
+    <div style={{textAlign:"center",fontSize:12,color:"#999",marginBottom:16}}>{c.projetos.length} projeto{c.projetos.length!==1?"s":""} · {allEqs.length} equip.</div>
+    <div style={{marginBottom:6}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={{fontSize:10,color:RED,fontWeight:700}}>Produzida</span><span style={{fontSize:10,color:RED,fontWeight:700}}>{avgP}%</span></div><ProgressBar value={avgP} color={RED}/></div>
+    <div><div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={{fontSize:10,color:GRAY,fontWeight:700}}>Embarcada</span><span style={{fontSize:10,color:GRAY,fontWeight:700}}>{avgE}%</span></div><ProgressBar value={avgE} color={GRAY}/></div>
+  </div>;
+}
+
+function App() {
+  const [projetos,setProjetos]=useState(null);
+  const [analistaSel,setAnalistaSel]=useState(null);
+  const [selCliente,setSelCliente]=useState(null);
+  const [selNum,setSelNum]=useState(null);
+  const [search,setSearch]=useState("");
+  const [ordemC,setOrdemC]=useState(null);
+  const [ordemP,setOrdemP]=useState(null);
+  const [toast,setToast]=useState(null);
+  const [logos,setLogos]=useState({});
+  const [loading,setLoading]=useState(true);
+  const [logR,setLogR]=useState([]);
+  const [showLog,setShowLog]=useState(false);
+  const [logVisto,setLogVisto]=useState(0);
+  const fileRef=useRef();
+
+  const pda=analistaSel?(projetos||[]).filter(p=>(p.analista||"Sem analista")===analistaSel):[];
+  const selected=selNum?pda.find(p=>p.num===selNum)??null:null;
+  const clientes=groupByClient(pda);
+  const cAtual=selCliente?clientes.find(c=>c.key===selCliente):null;
+  const analistas=projetos?groupByAnalista(projetos):[];
+
+  useEffect(()=>{
+    try{const d=store.get(STORAGE_KEY_PROJETOS);setProjetos(d?JSON.parse(d):[]);}catch{setProjetos([]);}
+    try{const d=store.get(STORAGE_KEY_LOGOS);if(d)setLogos(JSON.parse(d));}catch{}
+    try{const d=store.get(STORAGE_KEY_LOG);if(d)setLogR(JSON.parse(d));}catch{}
+    try{const d=store.get(STORAGE_KEY_VISTO);if(d)setLogVisto(parseInt(d)||0);}catch{}
+    setLoading(false);
+  },[]);
+
+  const showToast=msg=>{setToast(msg);setTimeout(()=>setToast(null),4000);};
+
+  const handleFile=e=>{
+    const file=e.target.files[0];if(!file)return;
+    const reader=new FileReader();
+    reader.onload=ev=>{
+      try{
+        const parsed=parseExcel(new Uint8Array(ev.target.result));
+        if(parsed.length>0){
+          const ant=projetos||[];
+          const novos=new Set(parsed.map(p=>p.num));
+          const rem=ant.filter(p=>!novos.has(p.num));
+          setProjetos(parsed);
+          store.set(STORAGE_KEY_PROJETOS,JSON.stringify(parsed));
+          if(rem.length>0){
+            const nl=[...logR,{data:new Date().toLocaleString("pt-BR"),projetos:rem.map(p=>({num:p.num,desc:p.desc}))}];
+            setLogR(nl);store.set(STORAGE_KEY_LOG,JSON.stringify(nl));
+          }
+          showToast(`Upload concluído! ${parsed.length} projeto${parsed.length!==1?"s":""} carregado${parsed.length!==1?"s":""}${rem.length>0?` · ${rem.length} removido${rem.length!==1?"s":""}`:""}.`);
+        }else alert("Nenhum dado encontrado.");
+      }catch{alert("Erro ao ler a planilha.");}
+    };
+    reader.readAsArrayBuffer(file);
+    e.target.value="";
+  };
+
+  const pf=(cAtual?cAtual.projetos:[])
+    .filter(p=>p.num.toLowerCase().includes(search.toLowerCase())||p.desc.toLowerCase().includes(search.toLowerCase()))
+    .sort((a,b)=>{
+      if(ordemP){const pa=parsePeso(a.pesoTotal),pb=parsePeso(b.pesoTotal);return ordemP==="asc"?pa-pb:pb-pa;}
+      if(ordemC){const da=parseDataOrdem(a.dataContrato),db=parseDataOrdem(b.dataContrato);return ordemC==="asc"?da-db:db-da;}
+      return a.num.localeCompare(b.num,"pt-BR",{numeric:true});
+    });
+
+  const totalLog=logR.reduce((s,e)=>s+e.projetos.length,0);
+
+  if(loading) return <div style={{minHeight:"100vh",background:LIGHTGRAY,display:"flex",alignItems:"center",justifyContent:"center",flexDirection:"column",gap:12}}>
+    <div style={{background:RED,width:48,height:48,borderRadius:10,display:"flex",alignItems:"center",justifyContent:"center"}}><span style={{color:"#fff",fontWeight:900,fontSize:22}}>C</span></div>
+    <span style={{color:GRAY,fontSize:14}}>Carregando...</span>
+  </div>;
+
+  return <div style={{minHeight:"100vh",background:LIGHTGRAY}}>
+    {/* Header */}
+    <div style={{background:DARK,padding:"0 20px",display:"flex",alignItems:"center",justifyContent:"space-between",height:56,boxShadow:"0 2px 8px rgba(0,0,0,0.3)",position:"sticky",top:0,zIndex:100}}>
+      <div style={{display:"flex",alignItems:"center",gap:10}}>
+        <div style={{background:RED,width:32,height:32,borderRadius:6,display:"flex",alignItems:"center",justifyContent:"center"}}><span style={{color:"#fff",fontWeight:900,fontSize:14}}>C</span></div>
+        <span style={{color:"#fff",fontWeight:800,fontSize:17,letterSpacing:.5}}>CONSILOS</span>
+        <span style={{color:"#555",fontSize:11,marginLeft:4,fontWeight:500}}>PORTAL DE PROJETOS</span>
+      </div>
+      <div style={{display:"flex",alignItems:"center",gap:6}}>
+        <button onClick={()=>{setShowLog(true);setLogVisto(totalLog);store.set(STORAGE_KEY_VISTO,String(totalLog));}} style={{background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",color:"#ccc",borderRadius:6,padding:"4px 10px",fontSize:11,cursor:"pointer",display:"flex",alignItems:"center",gap:5}}>
+          📋 Log{totalLog>logVisto&&<span style={{background:RED,color:"#fff",borderRadius:10,fontSize:9,fontWeight:800,padding:"1px 5px"}}>{totalLog-logVisto}</span>}
+        </button>
+        <input ref={fileRef} type="file" accept=".xlsx,.xls" onChange={handleFile} style={{display:"none"}}/>
+        <button onClick={()=>fileRef.current.click()} style={{background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",color:"#ccc",borderRadius:6,padding:"4px 10px",fontSize:11,cursor:"pointer",display:"flex",alignItems:"center",gap:5}}><span style={{fontSize:13}}>📂</span> Importar</button>
+      </div>
+    </div>
+
+    <div style={{maxWidth:700,margin:"0 auto",padding:"24px 16px"}}>
+      {selected?(
+        <ProjectDetail proj={selected} onBack={()=>setSelNum(null)} logos={logos}/>
+      ):cAtual?(
+        <>
+          <button onClick={()=>{setSelCliente(null);setSearch("");setOrdemC(null);setOrdemP(null);}} style={{background:"none",border:"none",color:RED,cursor:"pointer",fontSize:13,display:"flex",alignItems:"center",gap:4,marginBottom:16}}>← Voltar aos clientes</button>
+          <div style={{background:DARK,borderRadius:10,padding:"14px 18px",marginBottom:20,display:"flex",alignItems:"center",gap:14,justifyContent:"space-between"}}>
+            <div style={{display:"flex",alignItems:"center",gap:14}}>
+              {logos[cAtual.key]?<img src={logos[cAtual.key]} alt="logo" style={{height:40,maxWidth:100,objectFit:"contain",background:"#fff",borderRadius:6,padding:"3px 7px"}}/>
+                :<div style={{background:RED,borderRadius:8,width:40,height:40,display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,fontWeight:900,color:"#fff",flexShrink:0}}>{cAtual.label[0].toUpperCase()}</div>}
+              <div>
+                <div style={{color:"#aaa",fontSize:11,fontWeight:600}}>CLIENTE</div>
+                <div style={{color:"#fff",fontSize:17,fontWeight:800}}>{cAtual.label}</div>
+                <div style={{color:"#666",fontSize:12}}>{cAtual.projetos.length} projeto{cAtual.projetos.length!==1?"s":""}</div>
+              </div>
+            </div>
+            <button onClick={()=>downloadHTML(buildClientHTML(cAtual,pda,logos[cAtual.key]),`Consilos_${cAtual.label}.html`)} style={{background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",color:"#ccc",borderRadius:6,padding:"6px 12px",fontSize:11,cursor:"pointer",whiteSpace:"nowrap"}}>🌐 Exportar HTML</button>
+          </div>
+          <div style={{marginBottom:16,display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Buscar projeto..." style={{flex:1,minWidth:180,padding:"10px 14px",borderRadius:8,border:"1px solid #ddd",fontSize:14,boxSizing:"border-box",outline:"none"}}/>
+            <div style={{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
+              <span style={{fontSize:12,color:GRAY,fontWeight:600,whiteSpace:"nowrap"}}>Contrato:</span>
+              {[["asc","↑"],["desc","↓"]].map(([k,l])=><button key={k} onClick={()=>{setOrdemC(ordemC===k?null:k);setOrdemP(null);}} style={{padding:"5px 8px",borderRadius:6,border:`1px solid ${ordemC===k?RED:"#ccc"}`,background:ordemC===k?RED:"#fff",color:ordemC===k?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>{l}</button>)}
+              <span style={{fontSize:12,color:GRAY,fontWeight:600,whiteSpace:"nowrap",marginLeft:4}}>Peso:</span>
+              {[["asc","↑"],["desc","↓"]].map(([k,l])=><button key={k} onClick={()=>{setOrdemP(ordemP===k?null:k);setOrdemC(null);}} style={{padding:"5px 8px",borderRadius:6,border:`1px solid ${ordemP===k?RED:"#ccc"}`,background:ordemP===k?RED:"#fff",color:ordemP===k?"#fff":GRAY,fontSize:11,fontWeight:600,cursor:"pointer"}}>{l}</button>)}
+            </div>
+          </div>
+          <div style={{fontWeight:700,color:GRAY,fontSize:12,letterSpacing:1,marginBottom:12}}>{pf.length} PROJETO{pf.length!==1?"S":""}</div>
+          <div style={{display:"flex",flexDirection:"column",gap:10}}>
+            {pf.map(p=>{
+              const ap=p.equipamentos.length?Math.round(p.equipamentos.reduce((s,e)=>s+e.produzida,0)/p.equipamentos.length):0;
+              const ae=p.equipamentos.length?Math.round(p.equipamentos.reduce((s,e)=>s+e.embarcada,0)/p.equipamentos.length):0;
+              return <div key={p.num} onClick={()=>setSelNum(p.num)}
+                style={{background:"#fff",borderRadius:10,padding:"16px 18px",boxShadow:"0 2px 8px rgba(0,0,0,0.07)",cursor:"pointer",borderLeft:`5px solid ${RED}`,transition:"transform 0.15s,box-shadow 0.15s"}}
+                onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-2px)";e.currentTarget.style.boxShadow="0 6px 16px rgba(0,0,0,0.12)";}}
+                onMouseLeave={e=>{e.currentTarget.style.transform="";e.currentTarget.style.boxShadow="0 2px 8px rgba(0,0,0,0.07)";}}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+                  <div>
+                    <div style={{color:RED,fontSize:11,fontWeight:700,letterSpacing:1}}>{p.num}</div>
+                    <div style={{color:DARK,fontWeight:700,fontSize:15}}>{p.desc}</div>
+                    {(p.dataFap||p.dataContrato)&&<div style={{display:"flex",gap:12,marginTop:4,flexWrap:"wrap"}}>
+                      {p.dataFap&&<span style={{fontSize:11,color:"#888"}}>📅 FAP: <strong>{p.dataFap}</strong></span>}
+                      {p.dataContrato&&<span style={{fontSize:11,color:"#888"}}>📄 Contrato: <strong>{p.dataContrato}</strong></span>}
+                    </div>}
+                    {p.pesoTotal!=null&&p.pesoTotal!==""&&<div style={{display:"flex",gap:10,marginTop:4,flexWrap:"wrap"}}>
+                      <span style={{fontSize:11,color:"#888"}}>⚖️ Total: <strong>{formatPeso(p.pesoTotal)}</strong></span>
+                      {parsePeso(p.pesoF1)>0&&<span style={{fontSize:11,color:"#888"}}>F1: <strong>{formatPeso(p.pesoF1)}</strong></span>}
+                      {parsePeso(p.pesoF2)>0&&<span style={{fontSize:11,color:"#888"}}>F2: <strong>{formatPeso(p.pesoF2)}</strong></span>}
+                    </div>}
+                  </div>
+                  <div style={{display:"flex",alignItems:"center",gap:8}}>
+                    <LogoUpload projDesc={p.desc} projetos={pda} logos={logos} setLogos={setLogos} size={48}/>
+                    <span style={{color:"#bbb",fontSize:18}}>›</span>
+                  </div>
+                </div>
+                <div style={{marginTop:12,display:"flex",gap:16}}>
+                  <div style={{flex:1}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}><span style={{fontSize:11,color:RED,fontWeight:600}}>Produzida</span><span style={{fontSize:11,color:RED,fontWeight:700}}>{ap}%</span></div><ProgressBar value={ap} color={RED}/></div>
+                  <div style={{flex:1}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}><span style={{fontSize:11,color:GRAY,fontWeight:600}}>Embarcada</span><span style={{fontSize:11,color:GRAY,fontWeight:700}}>{ae}%</span></div><ProgressBar value={ae} color={GRAY}/></div>
+                </div>
+              </div>;
+            })}
+          </div>
+        </>
+      ):analistaSel?(
+        <>
+          <button onClick={()=>{setAnalistaSel(null);setSelCliente(null);}} style={{background:"none",border:"none",color:RED,cursor:"pointer",fontSize:13,display:"flex",alignItems:"center",gap:4,marginBottom:16}}>← Voltar aos analistas</button>
+          <div style={{background:DARK,borderRadius:10,padding:"14px 18px",marginBottom:20,display:"flex",alignItems:"center",gap:14}}>
+            <div style={{background:RED,borderRadius:"50%",width:44,height:44,display:"flex",alignItems:"center",justifyContent:"center",fontSize:16,fontWeight:900,color:"#fff",flexShrink:0}}>{initialsOf(analistaSel)}</div>
+            <div>
+              <div style={{color:"#aaa",fontSize:11,fontWeight:600}}>ANALISTA</div>
+              <div style={{color:"#fff",fontSize:17,fontWeight:800}}>{analistaSel}</div>
+              <div style={{color:"#666",fontSize:12}}>{pda.length} projeto{pda.length!==1?"s":""} · {clientes.length} cliente{clientes.length!==1?"s":""}</div>
+            </div>
+          </div>
+          <div style={{fontWeight:700,color:GRAY,fontSize:12,letterSpacing:1,marginBottom:16}}>{clientes.length} CLIENTE{clientes.length!==1?"S":""} · {pda.length} PROJETO{pda.length!==1?"S":""}</div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill, minmax(280px, 1fr))",gap:16}}>
+            {clientes.map(c=><ClienteCard key={c.key} c={c} logos={logos} onClick={()=>setSelCliente(c.key)}/>)}
+          </div>
+        </>
+      ):(
+        <>
+          <div style={{fontWeight:700,color:GRAY,fontSize:12,letterSpacing:1,marginBottom:16}}>{analistas.length} ANALISTA{analistas.length!==1?"S":""}</div>
+          {analistas.length===0&&<div style={{textAlign:"center",color:"#aaa",padding:48,fontSize:14}}>Importe uma planilha para começar.</div>}
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill, minmax(280px, 1fr))",gap:16}}>
+            {analistas.map(a=>{
+              const allEqs=a.projetos.flatMap(p=>p.equipamentos);
+              const avgP=allEqs.length?Math.round(allEqs.reduce((s,e)=>s+e.produzida,0)/allEqs.length):0;
+              const avgE=allEqs.length?Math.round(allEqs.reduce((s,e)=>s+e.embarcada,0)/allEqs.length):0;
+              return <div key={a.nome} onClick={()=>setAnalistaSel(a.nome)}
+                style={{background:"#fff",borderRadius:12,padding:"24px 20px",boxShadow:"0 2px 8px rgba(0,0,0,0.07)",cursor:"pointer",borderTop:`4px solid ${RED}`,transition:"transform 0.15s,box-shadow 0.15s"}}
+                onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-3px)";e.currentTarget.style.boxShadow="0 8px 20px rgba(0,0,0,0.12)";}}
+                onMouseLeave={e=>{e.currentTarget.style.transform="";e.currentTarget.style.boxShadow="0 2px 8px rgba(0,0,0,0.07)";}}>
+                <div style={{display:"flex",justifyContent:"center",marginBottom:16}}>
+                  <div style={{background:DARK,borderRadius:"50%",width:60,height:60,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,fontWeight:900,color:RED}}>{initialsOf(a.nome)}</div>
+                </div>
+                <div style={{textAlign:"center",fontWeight:800,fontSize:16,color:DARK,marginBottom:4}}>{a.nome}</div>
+                <div style={{textAlign:"center",fontSize:12,color:"#999",marginBottom:16}}>{a.projetos.length} projeto{a.projetos.length!==1?"s":""} · {allEqs.length} equip.</div>
+                <div style={{marginBottom:6}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={{fontSize:10,color:RED,fontWeight:700}}>Produzida</span><span style={{fontSize:10,color:RED,fontWeight:700}}>{avgP}%</span></div><ProgressBar value={avgP} color={RED}/></div>
+                <div><div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={{fontSize:10,color:GRAY,fontWeight:700}}>Embarcada</span><span style={{fontSize:10,color:GRAY,fontWeight:700}}>{avgE}%</span></div><ProgressBar value={avgE} color={GRAY}/></div>
+              </div>;
+            })}
+          </div>
+        </>
+      )}
+    </div>
+    {showLog&&<LogModal log={logR} onClose={()=>setShowLog(false)}/>}
+    {toast&&<Toast msg={toast} onClose={()=>setToast(null)}/>}
+  </div>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
